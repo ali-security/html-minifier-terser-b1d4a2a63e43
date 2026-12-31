@@ -3405,8 +3405,8 @@ test('a `<` kept as text before many nodes is minified in linear time', async ()
     { name: '\'a< \' + \'<!--x-->\'.repeat(n), removeComments', input: n => 'a< ' + '<!--x-->'.repeat(n), options: removing, linear: true },
     { name: '\'a< <!--x-->\'.repeat(n), removeComments', input: n => 'a< <!--x-->'.repeat(n), options: removing, linear: true },
     { name: '\'a\' + \'< <!--x-->\'.repeat(n), removeComments', input: n => 'a' + '< <!--x-->'.repeat(n), options: removing, linear: true },
-    // The pattern of the default custom fragments takes quadratic time on `<%` alone
-    { name: '\'<p>\' + \'<% \'.repeat(n) + \'</p>\'', input: n => '<p>' + '<% '.repeat(n) + '</p>', options: keeping, linear: false }
+    // Default custom fragments are found without a pattern that takes quadratic time on `<%` alone
+    { name: '\'<p>\' + \'<% \'.repeat(n) + \'</p>\'', input: n => '<p>' + '<% '.repeat(n) + '</p>', options: keeping, linear: true }
   ];
 
   for (const testCase of cases) {
@@ -4634,4 +4634,260 @@ test('minify Content-Security-Policy', async () => {
 
   input = '<meta http-equiv="content-security-policy" content="default-src \'self\'; img-src https://*;">';
   expect(await minify(input)).toBe(input);
+});
+
+test('linear-time processing on crafted inputs without ReDoS backtracking', async () => {
+  const maxDurationMs = 1000;
+  const nbsp = String.fromCharCode(0xA0);
+
+  async function expectFast(input, options = {}, shouldThrow = false) {
+    const start = Date.now();
+    if (shouldThrow) {
+      await expect(minify(input, options)).rejects.toThrow(/Parse Error/);
+    } else {
+      await minify(input, options);
+    }
+    expect(Date.now() - start).toBeLessThan(maxDurationMs);
+  }
+
+  // https://github.com/terser/html-minifier-terser/issues/252
+  // An end tag that is never closed is kept as written with what follows, rather than a parse error
+  await expectFast('<script>' + '</script'.repeat(500));
+  await expectFast('<img srcset="a' + ' '.repeat(30000) + 'b">');
+  await expectFast('<img srcset="a' + ' '.repeat(30000) + 'b">', { normalizeAttributeValues: false });
+  await expectFast('<script type="a' + ' '.repeat(30000) + 'b"></script>');
+  await expectFast('</' + 'a'.repeat(40000));
+  await expectFast('<p>a' + ' '.repeat(60000) + 'b</p>');
+  await expectFast('<meta name="viewport" content="' + '1'.repeat(60000) + '">');
+  await expectFast('<meta name="viewport" content="a' + ' '.repeat(60000) + 'b">');
+  await expectFast('<script><!--\na' + '\n'.repeat(40000) + 'b</script>', { minifyJS: true });
+  await expectFast('<b> '.repeat(4000) + ' </b>'.repeat(4000), { collapseWhitespace: true });
+  await expectFast('<!--[if IE]>' + ' '.repeat(60000) + 'x-->', { processConditionalComments: true });
+
+  // Additional whitespace / regex backtracking cases
+  await expectFast('<a href="a' + ' '.repeat(50000) + 'b">x</a>', { ignoreCustomFragments: [] });
+  await expectFast('<div style="a' + ' '.repeat(40000) + 'b;"></div>', { ignoreCustomFragments: [] });
+  await expectFast('<p>a' + ' '.repeat(15000) + '\n' + ' '.repeat(15000) + 'b</p>', {
+    collapseWhitespace: true,
+    preserveLineBreaks: true,
+    ignoreCustomFragments: []
+  });
+  await expectFast('<p>' + nbsp.repeat(30000) + '</p>', {
+    collapseWhitespace: true,
+    ignoreCustomFragments: []
+  });
+  await expectFast('<p>a' + nbsp.repeat(30000) + 'b<!-- c -->d</p>', {
+    collapseWhitespace: true,
+    removeComments: true,
+    ignoreCustomFragments: []
+  });
+  await expectFast('<style>url(' + ' '.repeat(1500) + 'x</style>', {
+    minifyCSS: true,
+    minifyURLs: 'https://example.com/',
+    ignoreCustomFragments: []
+  });
+  await expectFast('<p>a' + ' '.repeat(60000) + 'b<% a %></p>');
+  await expectFast('<p>' + '<%'.repeat(100000) + '</p>', {}, true);
+  await expectFast('<link rel="stylesheet" media="screen' + ' '.repeat(40000) + 'x">', {
+    minifyCSS: true,
+    ignoreCustomFragments: []
+  });
+
+  // Opening delimiters of one kind of custom fragment where the other kind has a closing one
+  await expectFast('?>' + '<?'.repeat(100000) + '<% a %>', {}, true);
+  // Each end tag of deeply nested markup used to walk back over all those before it
+  await expectFast('<div> a '.repeat(4000) + 'x' + ' </div>'.repeat(4000), { collapseWhitespace: true });
+  // Text in inline elements used to be checked from its start each time
+  await expectFast('<p>' + ('a'.repeat(100) + '<b></b>').repeat(10000) + '</p>', { collapseWhitespace: true });
+  // Where lines are broken, each entry is matched against `endTag`
+  await expectFast('</' + 'a'.repeat(40000), { maxLineLength: 100 });
+  // …which used to search all that is left of it after each line break for a `>`
+  await expectFast('</a\n'.repeat(20000), { maxLineLength: 100, noNewlinesBeforeTagClose: true });
+}, 60000);
+
+test('linear-time processing keeps the output as it was', async () => {
+  const nbsp = String.fromCharCode(0xA0);
+  // White space around `,` in `srcset` separates candidates, while a `,` alone may be part of a URL
+  expect(await minify('<img srcset="a.png 1x , b,c.png  2x,\n d.png 100w">')).toBe('<img srcset="a.png, b,c.png 2x, d.png 100w">');
+  expect(await minify('<script type=" text/javascript ;  charset=utf-8 "></script>')).toBe('<script type="text/javascript;charset=utf-8"></script>');
+  expect(await minify('<meta name="viewport" content="width = device-width, initial-scale = 1.0, maximum-scale = 1.50">'))
+    .toBe('<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1.5">');
+  expect(await minify('<p style="color: red  ;">x</p>')).toBe('<p style="color: red;">x</p>');
+  expect(await minify('<p>' + nbsp + ' a ' + nbsp + '</p>', { collapseWhitespace: true })).toBe('<p>' + nbsp + ' a ' + nbsp + '</p>');
+  expect(await minify('<p> \n a \n </p>', { collapseWhitespace: true, preserveLineBreaks: true })).toBe('<p>\na\n</p>');
+  // The URLs in CSS are what is between the quotes, or the parentheses without the white space
+  const urls = [];
+  await minify('<style>a{background:url( "https://example.com/a.png" )}b{background:url( \'c.png\')}i{background:url(  d.png  )}</style>', {
+    minifyCSS: true,
+    minifyURLs: function (url) {
+      urls.push(url);
+      return url;
+    }
+  });
+  expect(urls).toEqual(['https://example.com/a.png', 'c.png', 'd.png']);
+  expect(await minify('<link rel="stylesheet" media="screen  and (min-width: 100px)">', { minifyCSS: true }))
+    .toBe('<link rel="stylesheet" media="screen and (min-width:100px)">');
+  expect(await minify('<script><!--\nalert(1)\n  -->  </script>', { minifyJS: true })).toBe('<script>alert(1)</script>');
+  // Custom fragments keep the white space around them
+  expect(await minify('<p>a  <% a %>\n<% b %><? c ?>  b</p>')).toBe('<p>a  <% a %>\n<% b %><? c ?>  b</p>');
+  expect(await minify('<p>a<%<% b %></p>')).toBe('<p>a<%<% b %></p>');
+  // An end tag stays on the line before it, also where its `>` is on the next one
+  const breaking = { maxLineLength: 25, noNewlinesBeforeTagClose: true };
+  expect(await minify('<div>' + 'a'.repeat(30) + '</div>', { maxLineLength: 25 })).toBe('<div>\n' + 'a'.repeat(30) + '\n</div>');
+  expect(await minify('<div>' + 'a'.repeat(30) + '</div>', breaking)).toBe('<div>\n' + 'a'.repeat(30) + '</div>');
+  expect(await minify('<script>' + 'x'.repeat(30) + '\n</a\n></script>', breaking)).toBe('<script>\n' + 'x'.repeat(30) + '</a\n></script>');
+});
+
+/**
+ * Assert that the time `run` takes grows linearly with `count`: Doubling the input doubles a
+ * linear run but quadruples a quadratic one, so comparing growth rather than absolute time keeps
+ * the test independent of the machine. The best of several runs, alternating sizes, discounts
+ * load from elsewhere, and the constant absorbs timer noise where both runs are near-instant.
+ * Sizes double up to `count` from far below it, so that a regression fails where it still takes
+ * milliseconds, rather than running for minutes at full size.
+ * @param {function(number): Promise} run - Work on an input of size `count`
+ * @param {number} count - The smaller size of the last step, at which `run` should take milliseconds
+ * @param {string} label - What grew, for the failure message
+ */
+async function assertLinearGrowth(run, count, label) {
+  const time = async function (size) {
+    const started = Date.now();
+    await run(size);
+    return Date.now() - started;
+  };
+
+  let before = '';
+  for (let size = Math.ceil(count / 128); ; size = Math.min(size * 2, count)) {
+    let small = Infinity;
+    let large = Infinity;
+    // Steps below the last only guard against runaway time, so one sample suffices unless it fails
+    for (let attempt = size === count ? 1 : 0; attempt < 4; attempt++) {
+      small = Infinity;
+      large = Infinity;
+      for (let i = 0; i < (attempt ? 5 : 1); i++) {
+        small = Math.min(small, await time(size));
+        large = Math.min(large, await time(size * 2));
+      }
+      if (large <= small * 3 + 50) {
+        break;
+      }
+    }
+
+    if (large > small * 3 + 50) {
+      throw new Error(label + ' grew from ' + small + ' ms to ' + large + ' ms on twice the input (' + size + ' to ' + size * 2 + ')');
+    }
+    if (size === count) {
+      console.log(label + ': ' + before + size + ' -> ' + small + ' ms, ' + size * 2 + ' -> ' + large + ' ms');
+      return;
+    }
+    before = size + ' -> ' + small + ' ms, ';
+  }
+}
+
+test('linear-time processing of long runs that a pattern matches in part', async () => {
+  const nbsp = String.fromCharCode(0xA0);
+  for (const [label, char, toInput, options] of [
+    ['text', ' ', run => 'a' + run + 'b', {}],
+    ['comment', ' ', run => '<!--a' + run + 'b-->', {}],
+    ['attribute', ' ', run => '<p title="a' + run + 'b">x</p>', {}],
+    ['text beside a custom fragment', ' ', run => '<p>a' + run + 'b<?php c ?></p>', {}],
+    ['`srcset` whitespace', ' ', run => '<img srcset="a' + run + 'b">', {}],
+    ['`srcset` commas', ',', run => '<img srcset="a' + run + 'b, c">', {}],
+    ['script `type`', ' ', run => '<script type="a' + run + 'b"></script>', {}],
+    ['`style` attribute', ' ', run => '<p style="a:b' + run + 'c;">x</p>', {}],
+    ['viewport `meta`', '1', run => '<meta name="viewport" content="' + run + '">', {}],
+    ['no-break spaces', nbsp, run => '<p>a' + run + 'b</p>', { collapseWhitespace: true }],
+    ['script in a comment', '\n', run => '<script><!--' + run + 'a()</script>', { minifyJS: true }],
+    // Each `url(` used to be read on to the end of the style sheet
+    ['CSS `url()`', 'url(', run => '<style>a{b:' + run + '}</style>', { minifyCSS: true, minifyURLs: true }],
+    ['white space in CSS `url()`', ' ', run => '<style>a{b:url(' + run + 'x}</style>', { minifyCSS: true, minifyURLs: true }],
+    // Opening delimiters of custom fragments that nothing closes
+    ['unclosed custom fragments', '<% ', run => '<p>' + run + '</p>', { continueOnParseError: true }],
+    // What is left after each line break used to be searched to its end for a `>`
+    ['line breaks after end tag names', '</a\n', run => run, { maxLineLength: 100 }],
+    ['line breaks after end tag names, kept on their line', '</a\n', run => run, { maxLineLength: 100, noNewlinesBeforeTagClose: true }]
+  ]) {
+    await assertLinearGrowth(count => minify(toInput(char.repeat(count)), options), 20480, 'Processing ' + label);
+  }
+}, 180000);
+
+test('linear-time reading of stray end tags in deeply nested elements', async () => {
+  for (const [before, open, stray] of [
+    // Not open
+    ['', '<div>', '</b>'],
+    // Open far down the stack (7.2.0 has no scopes, special elements, or tables that end the search)
+    ['<p><button>', '<div>', '</p>'],
+    ['<x-a><div>', '<span>', '</x-a><i></i>'],
+    ['<b><table><tr><td>', '<span>', '</b>'],
+    // Start tags that look for an open element of another name
+    ['', '<div>', '<tbody>'],
+    ['', '<div>', '<tfoot>']
+  ]) {
+    await assertLinearGrowth(count => minify(before + open.repeat(count) + stray.repeat(count)), 10240, 'Reading `' + stray + '`');
+  }
+}, 180000);
+
+test('linear-time closing of elements inside nested `noframes` elements', async () => {
+  await assertLinearGrowth(count => minify('<noframes>'.repeat(count) + '<b>x</b>'.repeat(count)), 20480, 'Closing elements');
+}, 180000);
+
+test('linear-time trimming and collapsing of whitespace around nested and repeated elements', async () => {
+  for (const options of [{ collapseWhitespace: true }, { collapseWhitespace: true, preserveLineBreaks: true }]) {
+    await assertLinearGrowth(depth => minify('<b>'.repeat(depth) + 'x' + ' </b>'.repeat(depth), options), 4096, 'Trimming before inline end tags');
+  }
+  await assertLinearGrowth(depth => minify('<b>'.repeat(depth) + 'x' + ' <!-- --></b>'.repeat(depth), { collapseWhitespace: true, removeComments: true }), 4096, 'Trimming before removed comments');
+  await assertLinearGrowth(depth => minify('<div>'.repeat(depth) + 'x' + '</div>'.repeat(depth), { collapseWhitespace: true, preserveLineBreaks: true }), 4096, 'Trimming with line breaks preserved');
+  for (const element of ['<script>x</script>', '<link rel="x">']) {
+    await assertLinearGrowth(count => minify('<p>' + (element + ' ').repeat(count) + 'x', { collapseWhitespace: true }), 4096, 'Collapsing between `' + element + '`');
+  }
+}, 180000);
+
+test('linear-time reading of end tags with quoted values and of text before `htmlmin:ignore` comments', async () => {
+  const settle = function (promise) {
+    return promise.catch(function () {});
+  };
+  for (const run of ['</b a="<">', '</b a=">', '</b a=\'<b>"', '</b "<', '</b a="']) {
+    await assertLinearGrowth(count => settle(minify(run.repeat(count))), 10240, 'Reading `' + run + '`');
+    await assertLinearGrowth(count => settle(minify('<textarea>' + run.repeat(count))), 10240, 'Reading `' + run + '` in `textarea`');
+  }
+  for (const run of ['a', '<', 'a<!-- htmlmin:ignore -->', '<a b= ']) {
+    await assertLinearGrowth(count => settle(minify(run.repeat(count) + '<!-- htmlmin:ignore -->' + run.repeat(count) + '<!-- htmlmin:ignore -->', { continueOnParseError: true })), 10240, 'Reading `' + run + '` before `htmlmin:ignore`');
+  }
+}, 180000);
+
+test('end tags close the innermost open element of their name', async () => {
+  expect(await minify('<div><span><b>a</div>c')).toBe('<div><span><b>a</b></span></div>c');
+  expect(await minify('<DIV><b>a</div></B>c')).toBe('<div><b>a</b></div>c');
+  expect(await minify('<div><div>a</div>b</div></div>c')).toBe('<div><div>a</div>b</div>c');
+  expect(await minify('<div>a</p>b</div>')).toBe('<div>a<p></p>b</div>');
+  expect(await minify('<div>a</b>b</div>')).toBe('<div>ab</div>');
+  // Once closed, an element is not found again
+  expect(await minify('<i><b>a</i></b>c</i>')).toBe('<i><b>a</b></i>c');
+  // Start tags that close an open element of another name, and the `colgroup` a `col` opens
+  expect(await minify('<table><thead><tr><td>a<tbody><tr><td>b</table>')).toBe('<table><thead><tr><td>a</td></tr></thead><tbody><tr><td>b</td></tr></tbody></table>');
+  expect(await minify('<table><col><col></table>')).toBe('<table><colgroup><col><col></colgroup></table>');
+});
+
+test('minifyURLs keeps CSS URLs with escapes as written', async () => {
+  const toStyle = function (url) {
+    return '<style>a{background:url(' + url + ')}</style>';
+  };
+  const options = { minifyCSS: true, minifyURLs: 'https://example.com/' };
+
+  expect(await minify(toStyle('https://example.com/a.png'), options)).toBe(toStyle('a.png'));
+  for (const url of ['https://example.com/a\\(b\\).png', '"https://example.com/a\\(b\\).png"']) {
+    // The built-in URL minifier would read the backslashes as slashes
+    expect(await minify(toStyle(url), options)).toBe(await minify(toStyle(url), { minifyCSS: true }));
+
+    // A function gets the URL as written, and whole
+    const urls = [];
+    await minify(toStyle(url), {
+      minifyCSS: true,
+      minifyURLs: function (text) {
+        urls.push(text);
+        return text;
+      }
+    });
+    expect(urls).toEqual(['https://example.com/a\\(b\\).png']);
+  }
 });
