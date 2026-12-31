@@ -1,5 +1,6 @@
 import { test, expect } from '@jest/globals';
 import { parse } from 'parse5';
+import { decodeHTML } from 'entities';
 import { minify } from '../src/htmlminifier';
 
 test('`minifiy` exists', () => {
@@ -2542,6 +2543,160 @@ test('url attribute minification', async () => {
   input = '<img src="http://cdn.site.com/foo.png">';
   output = '<img src="//cdn.site.com/foo.png">';
   expect(await minify(input, { minifyURLs: { site: 'http://site.com/' } })).toBe(output);
+});
+
+test('URL minification keeps the scheme and host', async () => {
+  const site = 'https://example.com/';
+
+  // Shortened, these would run a script or lead to another host
+  for (const url of [
+    'https://example.com/javascript:alert(1)',
+    'https://example.com/JavaScript:alert(1)',
+    'https://example.com/javascript&colon;alert(1)',
+    'https://example.com/&#106;avascript:alert(1)',
+    'https://example.com/java&Tab;script:alert(1)',
+    'https://example.com/./javascript:alert(1)',
+    'https://example.com/a/../javascript:alert(1)',
+    'https://example.com/data:text/html,foo',
+    '//example.com/javascript:alert(1)',
+    '/javascript:alert(1)',
+    './javascript:alert(1)',
+    'https://example.com/&bsol;/evil.example/',
+    'https://example.com/&sol;&sol;evil.example/',
+    'https://example.com/&#47;&#x2f;evil.example/',
+    'https://example.com/foo:bar',
+    'tel:123'
+  ]) {
+    const input = `<a href="${url}">foo</a>`;
+    expect(await minify(input, { minifyURLs: site })).toBe(input);
+    expect(await minify(input, { minifyURLs: { site } })).toBe(input);
+  }
+
+  const nested = '<a href="https://example.com/a/b/javascript:alert(1)">foo</a>';
+  expect(await minify(nested, { minifyURLs: 'https://example.com/a/b/' })).toBe(nested);
+
+  const decoded = '<a href="https://example.com/javascript&colon;alert(1)">foo</a>';
+  expect(await minify(decoded, { decodeEntities: true, minifyURLs: site })).toBe(
+    '<a href="https://example.com/javascript:alert(1)">foo</a>'
+  );
+
+  const style = '<p style="background:url(https://example.com/foo:bar.png)"></p>';
+  expect(await minify(style, { minifyCSS: true, minifyURLs: site })).toBe(style);
+
+  const srcset = '<img srcset="https://example.com/,&sol;&sol;evil.example/foo.png 2x">';
+  expect(await minify(srcset, { minifyURLs: site })).toBe(srcset);
+});
+
+test('URL minification still shortens safe URLs', async () => {
+  for (const [url, output] of [
+    ['https://example.com/foo?bar=a:b', 'foo?bar=a%3Ab'],
+    ['https://example.com/foo?a=1&copy=2', 'foo?a=1&copy=2'],
+    ['https://example.com/foo&amp;bar', 'foo&amp;bar'],
+    ['https://example.com/foo/a:b', 'foo/a:b'],
+    ['https://other.example/foo', '//other.example/foo'],
+    ['https://example.com/index.html', '']
+  ]) {
+    const input = `<a href="${url}">foo</a>`;
+    expect(await minify(input, { minifyURLs: 'https://example.com/' })).toBe(`<a href="${output}">foo</a>`);
+  }
+
+  const input = '<a href="https://www.example.com/foo">foo</a>';
+  expect(await minify(input, { minifyURLs: { site: 'https://example.com/', ignore_www: true } })).toBe(
+    '<a href="foo">foo</a>'
+  );
+});
+
+// The URLs in markup, and the scheme and host each leads to, with character references decoded,
+// for what custom fragments in it may render as (or `null` where it is no URL then)
+function urlOrigins(html, site) {
+  return Array.from(html.matchAll(/(?:action|href|srcset)="([^"]*)"|url\(\s*['"]?([^'")]*)/g), function (match) {
+    const url = match[1] === undefined ? match[2] : match[1].replace(/\s+[0-9.]+[wx]$/, '');
+    return ['', '/', '//', String.fromCharCode(92), 'javascript:', 'http:', 'https:'].map(function (rendering) {
+      try {
+        const { protocol, host } = new URL(decodeHTML(url.replace(/<\?[\s\S]*?\?>/g, rendering)), site);
+        return protocol + '//' + host;
+      } catch (err) {
+        return null;
+      }
+    });
+  });
+}
+
+test('URL minification keeps the scheme and host of URLs with custom fragments', async () => {
+  const site = 'https://example.com/';
+  const outputs = [];
+  const inputs = [];
+
+  for (const [input, options] of [
+    // Character references, which browsers decode
+    ['<form action="https://example.com/&#47;b.example/"></form>', {}],
+    ['<form action="https://example.com/&bsol;b.example/"></form>', {}],
+    ['<form action="https://example.com/&Tab;/b.example/"></form>', {}],
+    // Custom fragments that may render as nothing or a slash at the start of the path
+    ['<form action="https://example.com/<?=$a?>/b/"></form>', {}],
+    ['<form action="https://example.com/<?=$a?><?=$b?>/c/"></form>', {}],
+    ['<a href="<?=$a?>/b/">c</a>', {}],
+    ['<img srcset="https://example.com/<?=$a?>/b.png 2x">', {}],
+    ['<p style="background: url(https://example.com/<?=$a?>/b.png)">c</p>', { minifyCSS: true }],
+    ['<p style="background: url(https://example.com/<?=$a?><?=$b?>/c.png)">c</p>', { minifyCSS: true }],
+    ['<style>p { background: url(https://example.com/<?=$a?>/b.png) }</style>', { minifyCSS: true }],
+    // Already without a host
+    ['<form action="/<?=$a?>/b/"></form>', {}],
+    ['<form action="/&#47;b.example/"></form>', {}],
+    ['<p style="background: url(/<?=$a?>/b.png)">c</p>', { minifyCSS: true }],
+    // Not at the start of the path
+    ['<form action="https://example.com/a&amp;b/"></form>', {}],
+    ['<form action="https://example.com/?a=<?= $b ?>&amp;c"></form>', {}],
+    // In templates, which go by placeholders of their own
+    ['<script type="text/html"><p style="background: url(https://example.com/<?=$a?>/b.png)">c</p></script>', {
+      minifyCSS: true,
+      processScripts: ['text/html']
+    }]
+  ]) {
+    const output = await minify(input, { ...options, minifyURLs: site });
+    outputs.push([input, urlOrigins(output, site)]);
+    inputs.push([input, urlOrigins(input, site)]);
+  }
+  expect(outputs).toEqual(inputs);
+
+  expect(await minify('<p style="background: url(https://example.com/<?=$a?>/b.png)">c</p>', {
+    minifyCSS: true,
+    minifyURLs: site
+  })).toBe('<p style="background:url(https://example.com/<?=$a?>/b.png)">c</p>');
+
+  // Not at the start of the path, so still shortened
+  expect(await minify('<p style="background: url(https://example.com/a/<?=$b?>/c.png)">c</p>', {
+    minifyCSS: true,
+    minifyURLs: site
+  })).toBe('<p style="background:url(a/<?=$b?>/c.png)">c</p>');
+  expect(await minify('<form action="https://example.com/a&amp;b/"></form>', { minifyURLs: site })).toBe(
+    '<form action="a&amp;b/"></form>'
+  );
+  const query = '<form action="https://example.com/?a=<?= $b ?>&amp;c"></form>';
+  const shortened = await minify(query, { minifyURLs: site });
+  expect(shortened).not.toBe(query);
+  expect(shortened).not.toContain('example.com');
+});
+
+test('URL minification keeps the scheme and host of URLs without a host of their own', async () => {
+  const site = 'https://example.com/';
+  const outputs = [];
+  const inputs = [];
+
+  // Browsers ignore leading control characters as well as tabs and line breaks anywhere, and read
+  // backslashes as slashes
+  for (const url of [
+    'https:/b.example/c',
+    'HTTPS:' + String.fromCharCode(92) + 'b.example/c',
+    'ht\ttps:\n/b.example/c',
+    String.fromCharCode(1) + 'https:b.example/c',
+    String.fromCharCode(1, 32, 31) + 'https:/b.example/c'
+  ]) {
+    const input = `<a href="${url}">foo</a>`;
+    outputs.push([input, urlOrigins(await minify(input, { minifyURLs: site }), site)]);
+    inputs.push([input, urlOrigins(input, site)]);
+  }
+  expect(outputs).toEqual(inputs);
 });
 
 test('srcset attribute minification', async () => {

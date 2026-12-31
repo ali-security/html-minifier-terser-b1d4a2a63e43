@@ -294,6 +294,45 @@ function decodeHTMLAttribute(value) {
   });
 }
 
+// The scheme and host a browser ends up with for a URL in the markup
+function resolveOrigin(url, site, ignoreWww) {
+  const { protocol, host } = new URL(decodeHTMLAttribute(url), site);
+  return protocol + '//' + (ignoreWww ? host.replace(/^www\./, '') : host);
+}
+
+// What custom fragments may render as that bears on the scheme and host of a URL
+const fragmentRenderings = ['', '/', '//', 'javascript:'];
+
+/**
+ * Whether a shortened URL leads to the scheme and host the URL it comes from does, also with
+ * custom fragment placeholders in it rendered as whatever they may stand for
+ * @param {string} url - URL, shortened
+ * @param {string} text - URL, as written
+ * @param {{site: string, ignore_www: boolean}} relateUrlOptions
+ * @param {string[]} fragmentMarkers - Markers of the custom fragment placeholders in use
+ */
+function keepsOrigin(url, text, relateUrlOptions, fragmentMarkers) {
+  const { site, ignore_www: ignoreWww } = relateUrlOptions;
+  const markers = fragmentMarkers.filter(function (marker) {
+    return text.indexOf(marker) !== -1;
+  });
+  if (!markers.length) {
+    return resolveOrigin(url, site, ignoreWww) === resolveOrigin(text, site, ignoreWww);
+  }
+  const placeholder = new RegExp('(' + markers.join('|') + ')[0-9]+\\1', 'g');
+  const rendered = function (value, rendering) {
+    try {
+      return resolveOrigin(value.replace(placeholder, rendering), site, ignoreWww);
+    } catch (err) {
+      // Not a URL once rendered so
+      return null;
+    }
+  };
+  return fragmentRenderings.every(function (rendering) {
+    return rendered(url, rendering) === rendered(text, rendering);
+  });
+}
+
 /**
  * Escape the ampersands that browsers would read as starting a character reference
  * @param {string} value - Attribute value, decoded
@@ -670,7 +709,10 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, pla
           descriptor = ' ' + num + suffix;
         }
       }
-      return options.minifyURLs(url) + descriptor;
+      const minified = options.minifyURLs(url);
+      // Browsers skip commas at the start of a candidate, so the rest would become the URL
+      const startsWithComma = typeof minified === 'string' && decodeHTMLAttribute(minified).startsWith(',');
+      return (startsWithComma ? url : minified) + descriptor;
     }).join(', ');
   } else if (isMetaViewport(tag, attrs) && attrName === 'content') {
     attrValue = attrValue.replace(/\s+/g, '').replace(/[0-9]+\.[0-9]+/g, function (numString) {
@@ -1164,14 +1206,19 @@ const processOptions = (inputOptions) => {
         relateUrlOptions = {};
       }
 
-      options.minifyURLs = function (text) {
+      // Markers of the custom fragment placeholders in the markup being minified (see `minifyHTML`)
+      const fragmentMarkers = [];
+
+      options.minifyURLs = Object.assign(function (text) {
         try {
-          return RelateURL.relate(text, relateUrlOptions);
+          const url = RelateURL.relate(text, relateUrlOptions);
+          // A shortened URL can mean something else on its own, such as `javascript:…` or `//host`
+          return keepsOrigin(url, text, relateUrlOptions, fragmentMarkers) ? url : text;
         } catch (err) {
           options.log(err);
           return text;
         }
-      };
+      }, { fragmentMarkers });
     } else {
       options[key] = option;
     }
@@ -1346,6 +1393,11 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
       if (!uidAttr) {
         uidAttr = uniqueId(value);
         uidPattern = new RegExp('(\\s*)' + uidAttr + '([0-9]+)' + uidAttr + '(\\s*)', 'g');
+
+        // What a placeholder stands for may change where a shortened URL leads
+        if (options.minifyURLs.fragmentMarkers) {
+          options.minifyURLs.fragmentMarkers.push(uidAttr);
+        }
 
         if (options.minifyCSS) {
           options.minifyCSS = (function (fn) {
@@ -1914,6 +1966,12 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
   }
   if (options.collapseWhitespace && !restKept) {
     squashTrailingWhitespace('br');
+  }
+
+  // URLs of other markup do not hold these placeholders
+  if (uidAttr && options.minifyURLs.fragmentMarkers) {
+    const fragmentMarkers = options.minifyURLs.fragmentMarkers;
+    fragmentMarkers.splice(fragmentMarkers.indexOf(uidAttr), 1);
   }
 
   return joinResultSegments(buffer, options, restKept, uidPattern
