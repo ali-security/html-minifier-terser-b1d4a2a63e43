@@ -325,7 +325,8 @@ function escapeDelimiters(value, source) {
  * rest of a character reference (e.g., `&amp;<?= $a ?>`), so that it has to stay escaped
  * @param {string} value - Attribute value, as written
  * @param {{markers: string[], toSource: function(string): string}} placeholders - What custom
- *   fragment and `htmlmin:ignore` placeholders hold, and what puts back what they stand for
+ *   fragment and `htmlmin:ignore` placeholders hold, and what puts back what they stand for (as
+ *   written, so `htmlmin:ignore` blocks with their comments)
  */
 function holdsOpenReference(value, placeholders) {
   if (value.indexOf('&') === -1) {
@@ -338,7 +339,9 @@ function holdsOpenReference(value, placeholders) {
     const pattern = new RegExp('&(?:amp|#0*38|#x0*26);?#?[0-9a-z]*((?:\\t|<!--)' + marker + '[0-9]+(?:' + marker + '|-->))', 'gi');
     // Placeholders include the whitespace around what they stand for
     return Array.from(value.matchAll(pattern)).some(function (match) {
-      return !/^\s/.test(placeholders.toSource(match[1]));
+      // What an `htmlmin:ignore` block holds follows its comment
+      const source = placeholders.toSource(match[1]);
+      return !/^\s/.test(source.startsWith(ignoreMarker) ? source.slice(ignoreMarker.length) : source);
     });
   });
 }
@@ -388,10 +391,218 @@ function minifies(fn) {
   return fn !== identity && fn !== identityAsync && fn.minifies !== false;
 }
 
-async function minifyStyle(attrValue, options, markers) {
+const ignoreMarker = '<!-- htmlmin:ignore -->';
+// Words after which a `/` starts a regular expression, not a division
+const regexAfterWords = new Set(['await', 'case', 'delete', 'do', 'else', 'in', 'instanceof', 'new', 'of', 'return', 'throw', 'typeof', 'void', 'yield']);
+
+function isWordChar(char) {
+  return /[\w$]/.test(char) || char.charCodeAt(0) > 127;
+}
+
+/**
+ * The context of JavaScript or CSS code at each of `positions` (sorted): '' for code, the quote
+ * of a string, '//' or '/*' for a comment, '/' for a regular expression, or 'url(' for an
+ * unquoted URL in CSS
+ * @param {string} code
+ * @param {number[]} positions
+ * @param {boolean} isCSS
+ */
+function lexContexts(code, positions, isCSS) {
+  const contexts = [];
+  const braces = [];
+  let next = 0;
+  let state = '';
+  let regexAllowed = true;
+  let inClass = false;
+  for (let i = 0; i < code.length && next < positions.length; i++) {
+    while (next < positions.length && positions[next] <= i) {
+      contexts.push(state);
+      next++;
+    }
+    const char = code.charAt(i);
+    if (state === '\'' || state === '"') {
+      if (char === '\\') {
+        i++;
+      } else if (char === state || char === '\n' || char === '\r') {
+        state = '';
+        regexAllowed = false;
+      }
+    } else if (state === '`') {
+      if (char === '\\') {
+        i++;
+      } else if (char === '`') {
+        state = '';
+        regexAllowed = false;
+      } else if (char === '$' && code.charAt(i + 1) === '{') {
+        braces.push(true);
+        state = '';
+        regexAllowed = true;
+        i++;
+      }
+    } else if (state === '//') {
+      if (char === '\n' || char === '\r' || code.charCodeAt(i) === 0x2028 || code.charCodeAt(i) === 0x2029) {
+        state = '';
+        regexAllowed = true;
+      }
+    } else if (state === '/*') {
+      if (char === '*' && code.charAt(i + 1) === '/') {
+        state = '';
+        i++;
+      }
+    } else if (state === '/') {
+      if (char === '\\') {
+        i++;
+      } else if (char === '[') {
+        inClass = true;
+      } else if (char === ']') {
+        inClass = false;
+      } else if ((char === '/' && !inClass) || char === '\n' || char === '\r') {
+        state = '';
+        regexAllowed = false;
+      }
+    } else if (state === 'url(') {
+      if (char === '\\') {
+        i++;
+      } else if (char === ')') {
+        state = '';
+      }
+    } else if (char === '\'' || char === '"' || (char === '`' && !isCSS)) {
+      state = char;
+    } else if (char === '/' && code.charAt(i + 1) === '*') {
+      state = '/*';
+      i++;
+    } else if (isCSS) {
+      if ((char === 'u' || char === 'U') && code.slice(i, i + 4).toLowerCase() === 'url(') {
+        let j = i + 4;
+        while (j < code.length && /\s/.test(code.charAt(j))) {
+          j++;
+        }
+        if (code.charAt(j) !== '\'' && code.charAt(j) !== '"') {
+          state = 'url(';
+        }
+        i = j - 1;
+      }
+    } else if (char === '/' && code.charAt(i + 1) === '/') {
+      state = '//';
+      i++;
+    } else if (char === '<' && code.startsWith('<!--', i)) {
+      // A comment up to the end of the line, too
+      state = '//';
+      i += 3;
+    } else if (char === '/') {
+      if (regexAllowed) {
+        state = '/';
+        inClass = false;
+      } else {
+        regexAllowed = true;
+      }
+    } else if (isWordChar(char)) {
+      let j = i + 1;
+      while (j < code.length && isWordChar(code.charAt(j))) {
+        j++;
+      }
+      regexAllowed = regexAfterWords.has(code.slice(i, j));
+      i = j - 1;
+    } else if (char === '}') {
+      // The end of a template literal substitution
+      if (braces.pop()) {
+        state = '`';
+      }
+      regexAllowed = true;
+    } else if (char === '{') {
+      braces.push(false);
+      regexAllowed = true;
+    } else if (char === ')' || char === ']') {
+      regexAllowed = false;
+    } else if (!/\s/.test(char)) {
+      regexAllowed = true;
+    }
+  }
+  while (next < positions.length) {
+    contexts.push(state);
+    next++;
+  }
+  return contexts;
+}
+
+/**
+ * The placeholders in code (by marker and number), with the context each is in, and the
+ * placeholder as it stands there
+ * @param {string} code
+ * @param {string[]} markers
+ * @param {boolean} isCSS
+ * @returns {Array<[string, string, string]>}
+ */
+function placeholderContexts(code, markers, isCSS) {
+  const found = [];
+  markers.forEach(function (marker) {
+    const pattern = new RegExp('(?:<!--)?(' + marker + '[0-9]+)(?:' + marker + '|-->)?', 'g');
+    let match;
+    while ((match = pattern.exec(code))) {
+      found.push({ index: match.index, key: match[1], placeholder: match[0] });
+    }
+  });
+  found.sort(function (a, b) {
+    return a.index - b.index;
+  });
+  const contexts = found.length ? lexContexts(code, found.map(function (placeholder) { return placeholder.index; }), isCSS) : [];
+  return found.map(function (placeholder, i) {
+    return [placeholder.key, contexts[i], placeholder.placeholder];
+  });
+}
+
+/**
+ * Custom fragment placeholders as minifiers get them, with the whitespace around what they stand
+ * for (which may end a line comment, say)
+ * @param {string} code
+ * @param {{markers: string[], toSource: function(string): string}} placeholders
+ */
+function expandPlaceholders(code, placeholders) {
+  const pattern = new RegExp('\\t?(' + placeholders.markers.join('|') + ')[0-9]+\\1\\t?', 'g');
+  return code.replace(pattern, function (match) {
+    const source = placeholders.toSource(match);
+    return source.slice(0, source.length - source.trimStart().length) + match.replace(/^\t|\t$/g, '') +
+      source.slice(source.trimEnd().length);
+  });
+}
+
+/**
+ * Minify JavaScript or CSS, unless that moves a custom fragment or `htmlmin:ignore` placeholder
+ * into another string, comment, or the like, or out of one: what it stands for is not escaped for
+ * that, so that it would read differently there; such code is kept as written
+ * @param {Function} minifier - `minifyJS` or `minifyCSS`
+ * @param {string} code
+ * @param {*} type - What the minifier gets after the code
+ * @param {{markers: string[], toSource: function(string): string}} placeholders
+ * @param {boolean} [isCSS]
+ */
+async function minifyCode(minifier, code, type, placeholders, isCSS) {
+  const result = await minifier(code, type);
+  if (typeof result !== 'string' || result === code || !placeholders.markers.length) {
+    return result;
+  }
+  const before = new Map(placeholderContexts(expandPlaceholders(code, placeholders), placeholders.markers, isCSS));
+  if (!before.size) {
+    return result;
+  }
+  // Placeholders the minifier drops (as in comments) are no matter, nor `htmlmin:ignore` blocks it
+  // moves into a string with other quotes (as when normalizing them) that they do not hold (unlike
+  // template code, which may output any quotes)
+  const moved = placeholderContexts(result, placeholders.markers, isCSS).some(function (placeholder) {
+    const context = before.get(placeholder[0]);
+    if (context === placeholder[1]) {
+      return false;
+    }
+    return !/^['"]$/.test(context) || !/^['"]$/.test(placeholder[1]) || !placeholder[2].startsWith('<!--') ||
+      placeholders.toSource(placeholder[2]).indexOf(placeholder[1]) !== -1;
+  });
+  return moved ? code : result;
+}
+
+async function minifyStyle(attrValue, options, placeholders) {
   // As with event handlers, minify what browsers read
   const code = options.decodeEntities || attrValue.indexOf('&') === -1 ? attrValue : decodeHTMLAttribute(attrValue);
-  const result = await options.minifyCSS(code, 'inline');
+  const result = await minifyCode(options.minifyCSS, code, 'inline', placeholders, true);
   // Left alone (e.g., as CSS that fails to minify), the value stays as written
   if (result === code) {
     return attrValue;
@@ -402,7 +613,7 @@ async function minifyStyle(attrValue, options, markers) {
   }
   // Decoded template delimiters would be template code (unlike placeholders)
   const escaped = escapeReferences(result).replace(/<(?=[?%!])/g, function (char, offset, text) {
-    return markers.some(function (marker) {
+    return placeholders.markers.some(function (marker) {
       return text.startsWith('<!--' + marker, offset);
     }) ? char : '&lt;';
   });
@@ -418,7 +629,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, pla
     // Browsers decode attribute values before running event-handler JS—
     // decode first so the minifier gets valid JavaScript
     const code = options.decodeEntities || attrValue.indexOf('&') === -1 ? attrValue : decodeHTMLAttribute(attrValue);
-    const result = await options.minifyJS(code, true);
+    const result = await minifyCode(options.minifyJS, code, true, placeholders);
     // With `decodeEntities`, `normalizeAttr` escapes the value
     return options.decodeEntities ? result : escapeReferences(result);
   } else if (attrName === 'class') {
@@ -441,7 +652,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, pla
         attrValue = attrValue.replace(/\s*;$/, ';');
       }
       attrValue = minifies(options.minifyCSS)
-        ? await minifyStyle(attrValue, options, placeholders.markers)
+        ? await minifyStyle(attrValue, options, placeholders)
         : await options.minifyCSS(attrValue, 'inline');
     }
     return attrValue;
@@ -476,7 +687,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, pla
     attrValue = trimWhitespace(attrValue.replace(/\s*;\s*/g, ';'));
   } else if (isMediaQuery(tag, attrs, attrName)) {
     attrValue = trimWhitespace(attrValue);
-    return options.minifyCSS(attrValue, 'media');
+    return minifyCode(options.minifyCSS, attrValue, 'media', placeholders, true);
   }
   return attrValue;
 }
@@ -575,8 +786,10 @@ async function processScript(text, options, tag, currentAttrs, placeholders) {
   for (let i = 0, len = currentAttrs.length; i < len; i++) {
     if (currentAttrs[i].name.toLowerCase() === 'type' &&
       options.processScripts.indexOf(currentAttrs[i].value) > -1) {
-      // Minifying may decode what the template escapes for the element around it
-      const minified = await minifyHTML(text, options, undefined, placeholders);
+      // Minifying may decode what the template escapes for the element around it; what
+      // placeholders stand for is put back, as the markup is read with it (minifying it then
+      // goes by placeholders of its own, which change the options)
+      const minified = await minifyHTML(placeholders.toSource(text), Object.create(options));
       return breaksRawText(minified, tag) ? text : minified;
     }
   }
@@ -790,7 +1003,7 @@ async function normalizeAttr(attr, attrs, tag, options, placeholders) {
   };
 }
 
-function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
+function buildAttr(normalized, hasUnarySlash, options, isLast, placeholders) {
   const attrName = normalized.name;
   let attrValue = normalized.value;
   const attr = normalized.attr;
@@ -799,7 +1012,8 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
   let emittedAttrValue;
 
   if (typeof attrValue !== 'undefined' && (!options.removeAttributeQuotes ||
-    ~attrValue.indexOf(uidAttr) || !canRemoveAttributeQuotes(attrValue))) {
+    placeholders.markers.some(function (marker) { return attrValue.indexOf(marker) !== -1; }) ||
+    !canRemoveAttributeQuotes(attrValue))) {
     if (!options.preventAttributesEscaping) {
       if (typeof options.quoteCharacter === 'undefined') {
         const apos = (attrValue.match(/'/g) || []).length;
@@ -807,6 +1021,11 @@ function buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr) {
         attrQuote = apos < quot ? '\'' : '"';
       } else {
         attrQuote = options.quoteCharacter === '\'' ? '\'' : '"';
+      }
+      // What a placeholder stands for is not escaped, so that it cannot go into quotes it holds
+      if (attr.quote && attrQuote !== attr.quote &&
+        placeholders.toSource(attrValue).split(attrQuote).length > attrValue.split(attrQuote).length) {
+        attrQuote = attr.quote;
       }
       if (attrQuote === '"') {
         attrValue = attrValue.replace(/"/g, '&#34;');
@@ -1180,18 +1399,23 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
   }
 
   // What custom fragment and `htmlmin:ignore` placeholders hold (also those of the markup this
-  // is part of, e.g., for conditional comments), and what puts back what they stand for
+  // is part of, e.g., for conditional comments), and what puts back what they stand for, as written
+  // (`htmlmin:ignore` blocks with their comments)
+  const reFragmentPlaceholder = uidAttr && new RegExp('\\t?' + uidAttr + '([0-9]+)' + uidAttr + '\\t?', 'g');
+  const reIgnorePlaceholder = uidIgnore && new RegExp('<!--' + uidIgnore + '([0-9]+)-->', 'g');
   const placeholders = {
     markers: [uidIgnore, uidAttr].filter(Boolean).concat(outerPlaceholders ? outerPlaceholders.markers : []),
     toSource: function (text) {
-      if (uidPattern) {
-        text = text.replace(uidPattern, function (match, prefix, index) {
-          return ignoredCustomMarkupChunks[+index][0];
+      if (uidAttr && text.indexOf(uidAttr) !== -1) {
+        text = text.replace(reFragmentPlaceholder, function (match, index) {
+          const chunks = ignoredCustomMarkupChunks[+index];
+          return chunks ? chunks[0] : match;
         });
       }
-      if (uidIgnore) {
-        text = text.replace(new RegExp('<!--' + uidIgnore + '([0-9]+)-->', 'g'), function (match, index) {
-          return ignoredMarkupChunks[+index];
+      if (uidIgnore && text.indexOf(uidIgnore) !== -1) {
+        text = text.replace(reIgnorePlaceholder, function (match, index) {
+          const content = ignoredMarkupChunks[+index];
+          return content === undefined ? match : ignoreMarker + content + ignoreMarker;
         });
       }
       return outerPlaceholders ? outerPlaceholders.toSource(text) : text;
@@ -1338,8 +1562,9 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
     customAttrAssign: options.customAttrAssign,
     customAttrSurround: options.customAttrSurround,
     html5: options.html5,
+    toSource: placeholders.markers.length ? placeholders.toSource : undefined,
 
-    start: async function (tag, attrs, unary, unarySlash, autoGenerated) {
+    start: async function (tag, attrs, unary, unarySlash, autoGenerated, written) {
       if (tag.toLowerCase() === 'svg') {
         options = Object.create(options);
         options.caseSensitive = true;
@@ -1399,28 +1624,35 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
       }
 
       const openTag = '<' + tag;
-      const hasUnarySlash = unarySlash && options.keepClosingSlash;
+      // `written` includes the slash, if there is one
+      const hasUnarySlash = written === undefined && unarySlash && options.keepClosingSlash;
 
       bufferPush(openTag);
 
-      if (options.sortAttributes) {
-        options.sortAttributes(tag, attrs);
-      }
-
-      const parts = [];
-      for (let i = attrs.length, isLast = true; --i >= 0;) {
-        const normalized = await normalizeAttr(attrs[i], attrs, tag, options, placeholders);
-        if (normalized) {
-          parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr));
-          isLast = false;
+      if (written !== undefined) {
+        // Template code holds the quote of a value, so that browsers read the attributes as
+        // written only
+        buffer.push(buffer.pop() + placeholders.toSource(written));
+      } else {
+        if (options.sortAttributes) {
+          options.sortAttributes(tag, attrs);
         }
-      }
-      if (parts.length > 0) {
-        buffer.push(' ');
-        buffer.push.apply(buffer, parts);
-      } else if (optional && optionalStartTags.has(tag)) {
-        // start tag must never be omitted if it has any attributes
-        optionalStartTag = tag;
+
+        const parts = [];
+        for (let i = attrs.length, isLast = true; --i >= 0;) {
+          const normalized = await normalizeAttr(attrs[i], attrs, tag, options, placeholders);
+          if (normalized) {
+            parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, placeholders));
+            isLast = false;
+          }
+        }
+        if (parts.length > 0) {
+          buffer.push(' ');
+          buffer.push.apply(buffer, parts);
+        } else if (optional && optionalStartTags.has(tag)) {
+          // start tag must never be omitted if it has any attributes
+          optionalStartTag = tag;
+        }
       }
 
       buffer.push(buffer.pop() + (hasUnarySlash ? '/' : '') + '>');
@@ -1555,13 +1787,13 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
         }
       }
       if (isExecutableScript(currentTag, currentAttrs)) {
-        const minified = await options.minifyJS(text);
+        const minified = await minifyCode(options.minifyJS, text, undefined, placeholders);
         if (!endsFallback(minified)) {
           text = minified;
         }
       }
       if (isStyleSheet(currentTag, currentAttrs)) {
-        const minified = await options.minifyCSS(text);
+        const minified = await minifyCode(options.minifyCSS, text, undefined, placeholders, true);
         if (!endsFallback(minified)) {
           text = minified;
         }
